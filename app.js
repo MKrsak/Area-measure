@@ -544,11 +544,17 @@ function segmentGrabCut() {
     const i = ((y + y0) * W + x + x0) * 3;
     fs.push(state.feat[i], state.feat[i + 1], state.feat[i + 2]);
   }
-  const shadow = fs.length > 60 ? backgroundVariation(fs, x0, y0, bw, bh, 2, true) : null;
-  let comp = GrabCut.segment(rgba, bw, bh, inner, { hardBg: hard });
+  let shadow = fs.length > 60 ? backgroundVariation(fs, x0, y0, bw, bh, 2, true) : null;
+  if (shadow) {
+    let n = 0;
+    for (let i = 0; i < shadow.length; i++) n += shadow[i];
+    if (n < shadow.length * 0.005) shadow = null;          // nothing that looks like a shadow
+  }
+  const bias = 3 * Math.log(sensitivity());               // sensitivity 1.8 → object favoured, 0.4 → background
+  let comp = GrabCut.segment(rgba, bw, bh, inner, { hardBg: hard, bias });
   if (shadow) {
     // a grey object on a grey table looks like a shadow: then keep the plain result
-    const withHint = GrabCut.segment(rgba, bw, bh, inner, { hardBg: hard, bgHint: shadow });
+    const withHint = GrabCut.segment(rgba, bw, bh, inner, { hardBg: hard, bgHint: shadow, bias });
     let a = 0, c = 0;
     for (let i = 0; i < comp.length; i++) { a += comp[i]; c += withHint[i]; }
     if (c >= 0.6 * a) comp = withHint;
@@ -1681,7 +1687,8 @@ function endPointer(e, cancelled) {
     state.boxFromAI = false;
     state.userBox = true;
     state.objectSource = 'your box + image analysis';
-    segmentBox();
+    setBusy('✂️ Finding the object in your box…');
+    nextFrame().then(() => { segmentBox(); setBusy(''); });
   } else if (g.type === 'pan') {
     if (g.tap && !g.moved) {
       pushUndo();

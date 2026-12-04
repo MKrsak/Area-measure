@@ -217,8 +217,10 @@ const GrabCut = (() => {
 
   /* ---------- segmentation ----------
      rgba: ImageData.data of the region (w × h), inner: {x0,y0,x1,y1} box in
-     region coordinates (outside = background), hardBg: optional Uint8Array */
-  function segment(rgba, w, h, inner, { hardBg = null, bgHint = null, iters = 4, gamma = 50, hintCost = 4 } = {}) {
+     region coordinates (outside = background), hardBg: optional Uint8Array,
+     bgHint: pixels that start as background and pay `hintCost` to be object,
+     bias: > 0 favours object, < 0 background (the sensitivity setting)    */
+  function segment(rgba, w, h, inner, { hardBg = null, bgHint = null, iters = 4, gamma = 50, hintCost = 4, bias = 0 } = {}) {
     const N = w * h;
     const z = toLab(rgba, N);
     const fixedBg = new Uint8Array(N);
@@ -256,7 +258,7 @@ const GrabCut = (() => {
       for (let i = 0; i < N; i++) {
         if (fixedBg[i]) { tr[i] = -BIG; continue; }
         const p = i * 3;
-        tr[i] = negLog(gB, z[p], z[p + 1], z[p + 2]) - negLog(gF, z[p], z[p + 1], z[p + 2]) - (bgHint && bgHint[i] ? hintCost : 0);
+        tr[i] = negLog(gB, z[p], z[p + 1], z[p + 2]) - negLog(gF, z[p], z[p + 1], z[p + 2]) - (bgHint && bgHint[i] ? hintCost : 0) + bias;
       }
       const tree = maxflow(w, h, nl.slice(), tr);
       let changed = 0;
