@@ -46,6 +46,7 @@ async function measure(page, c) {
       const [x0, y0, x1, y1] = c.box;
       state.box = { x0: x0 * k, y0: y0 * k, x1: x1 * k, y1: y1 * k };
       state.boxFromAI = false;
+      state.userBox = true;
       state.objectSource = 'bench box';
       segmentBox();
       out.box = r();

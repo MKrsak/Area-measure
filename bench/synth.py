@@ -334,7 +334,7 @@ SCENES = [
     dict(name='s09-box30-ruler-beside', obj='rect', size=(200, 150), print='pink', table='cloth', height=30, shadow=1,
          note='3 cm thick box, ruler on the table beside it (expected bias)'),
     dict(name='s10-box30-ruler-on-top', obj='rect', size=(200, 150), print='pink', table='cloth', height=30, shadow=1,
-         ruler_on_object=True, ruler_pos=(-90, 25), ruler_len=150, note='3 cm thick box, ruler lying on top'),
+         ruler_on_object=True, ruler_pos=(-85, 10), ruler_len=150, note='3 cm thick box, ruler lying on top (fully on it)'),
     dict(name='s11-tape-carpet', obj='rect', size=(150, 150), print='pink', table='carpet', height=0.3, ruler='tape',
          ruler_angle=-90, ruler_pos=(-110, 95), note='tape measure, vertical, on carpet'),
     dict(name='s12-noisy-blurry', obj='rect', size=(240, 170), print='photo', table='cloth', height=0.5, blur=1.6, noise=7,

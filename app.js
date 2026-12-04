@@ -89,7 +89,7 @@ function loadImage(src) {
     feat: blurLab(toFeat(data, W, H), W, H),
     mask: new Uint8Array(W * H),
     maskCanvas: document.createElement('canvas'),
-    seed: null, objectName: '', src, G: null, periodPx: 0, tickPx: 0, perTick: 1, persp: null, gmag: null, quad: null,
+    seed: null, objectName: '', src, G: null, userBox: false, periodPx: 0, tickPx: 0, perTick: 1, persp: null, gmag: null, quad: null,
     rulerSource: 'not set – place the red handles on the ruler', boxFromAI: false,
     objectSource: 'image analysis (whole photo)',
   });
@@ -349,6 +349,7 @@ function sensitivity() { return parseFloat($('sensitivity').value) || 1; }
 // for dark grey objects on a grey background, which look like a shadow)
 function segmentBox(shadowMode = 2) {
   state.lastMethod = 'box';
+  if (state.userBox) return segmentGrabCut();
   const { W, H, lab } = state;
   // an AI box is only approximate: analyse the whole photo and use the box
   // just to pick the right shape; a box drawn by the user limits the analysis
@@ -511,6 +512,61 @@ function segmentBox(shadowMode = 2) {
       state.mask = polygonMask(q, W, H);
       state.objectSource += ' · straightened to a rectangle';
     }
+  }
+  update();
+}
+
+// A box drawn by the user: GrabCut (colour models + graph cut, see grabcut.js).
+// Follows the object's real edge even where its colour is close to the
+// background (a cream banknote on white paper, a silver coin on grey).
+function segmentGrabCut() {
+  const { W, H } = state;
+  const b = normBox(state.box);
+  const m = Math.max(8, Math.round(0.05 * Math.max(b.x1 - b.x0, b.y1 - b.y0)));
+  const x0 = Math.max(0, Math.floor(b.x0) - m), y0 = Math.max(0, Math.floor(b.y0) - m);
+  const x1 = Math.min(W - 1, Math.ceil(b.x1) + m), y1 = Math.min(H - 1, Math.ceil(b.y1) + m);
+  const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+  if (bw < 8 || bh < 8) return;
+  const rgba = state.workCanvas.getContext('2d', { willReadFrequently: true }).getImageData(x0, y0, bw, bh).data;
+  // the ruler is never the object (where it lies on the object, the strip is filled in again below)
+  const rm = rulerMask(true);
+  let hard = null;
+  if (rm) {
+    hard = new Uint8Array(bw * bh);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) hard[y * bw + x] = rm[(y + y0) * W + x + x0];
+  }
+  const inner = { x0: b.x0 - x0, y0: b.y0 - y0, x1: b.x1 - x0, y1: b.y1 - y0 };
+  // shadows: same colour as the background around the box, only darker
+  const fs = [];
+  for (let y = 0; y < bh; y += 2) for (let x = 0; x < bw; x += 2) {
+    if (x >= inner.x0 && x <= inner.x1 && y >= inner.y0 && y <= inner.y1) continue;
+    if (hard && hard[y * bw + x]) continue;
+    const i = ((y + y0) * W + x + x0) * 3;
+    fs.push(state.feat[i], state.feat[i + 1], state.feat[i + 2]);
+  }
+  const shadow = fs.length > 60 ? backgroundVariation(fs, x0, y0, bw, bh, 2, true) : null;
+  let comp = GrabCut.segment(rgba, bw, bh, inner, { hardBg: hard });
+  if (shadow) {
+    // a grey object on a grey table looks like a shadow: then keep the plain result
+    const withHint = GrabCut.segment(rgba, bw, bh, inner, { hardBg: hard, bgHint: shadow });
+    let a = 0, c = 0;
+    for (let i = 0; i < comp.length; i++) { a += comp[i]; c += withHint[i]; }
+    if (c >= 0.6 * a) comp = withHint;
+  }
+  comp = bestComponent(comp, bw, bh, { x0: inner.x0, y0: inner.y0, x1: inner.x1, y1: inner.y1 }) || comp;
+  if (rm) fillUnderRuler(comp, rm, x0, y0, bw, bh);
+  fillHoles(comp, bw, bh);
+  if ($('convex').checked) comp = convexFill(comp, bw, bh);
+  state.mask = new Uint8Array(W * H);
+  state.bgLike = new Uint8Array(W * H).fill(1);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) if (comp[y * bw + x]) {
+    state.mask[(y + y0) * W + x + x0] = 1; state.bgLike[(y + y0) * W + x + x0] = 0;
+  }
+  state.quad = null;
+  state.objectSource = state.objectSource.replace(/ · straightened.*$/, '');
+  if ($('rectFit').checked) {
+    const q = fitQuad(state.mask, W, H);
+    if (q) { state.quad = q; state.mask = polygonMask(q, W, H); state.objectSource += ' · straightened to a rectangle'; }
   }
   update();
 }
@@ -678,7 +734,7 @@ function fitLine(ps) {
 // Pixels of the ruler/tape body: walk across the ruler from the tick line
 // while pixels look like the ruler (its body color, or dark ticks/digits),
 // and along it beyond the detected ticks.
-function rulerMask() {
+function rulerMask(tight = false) {
   if (!state.periodPx || !state.ruler) return null;
   const { W, H, lab } = state;
   const { a, b } = state.ruler;
@@ -732,7 +788,7 @@ function rulerMask() {
     v.sort((p, q) => p - q);
     ext[side] = v[v.length >> 1] || 0;
   }
-  const pad = 2 + 3 * mm;                 // plus the shadow / gap next to it, and a bent tape
+  const pad = tight ? 1 : 2 + 3 * mm;     // plus the shadow / gap next to it, and a bent tape
   const o0 = -ext[-1] - pad, o1 = ext[1] + pad;
   // extend along the ruler while a cross-section still looks like the ruler
   const along = (dir) => {
@@ -785,7 +841,7 @@ function fillUnderRuler(comp, rm, x0, y0, bw, bh) {
 }
 
 // 1 where a pixel is background seen in different light (see segmentBox 3b)
-function backgroundVariation(fsamples, x0, y0, bw, bh, mode) {
+function backgroundVariation(fsamples, x0, y0, bw, bh, mode, darkOnly = false) {
   const { W, feat, lab } = state;
   const km = kmeans(fsamples, 6, 10);
   const nS = fsamples.length / 3, cs = [];
@@ -814,7 +870,7 @@ function backgroundVariation(fsamples, x0, y0, bw, bh, mode) {
     const [dc, c] = nearest(feat[i], feat[i + 1]);
     if (dc > thrC) continue;
     const db = feat[i + 2] - cs[c + 2];
-    if ((db < DARKER && db > DARKEST) || (db > BRIGHTER && std[p] > TEXTURE)) out[y * bw + x] = 1;
+    if ((db < DARKER && db > DARKEST) || (!darkOnly && db > BRIGHTER && std[p] > TEXTURE)) out[y * bw + x] = 1;
   }
   return out;
 }
@@ -1411,7 +1467,7 @@ function snapshot() {
     periodPx: state.periodPx, tickPx: state.tickPx, perTick: state.perTick, rulerKind: state.rulerKind,
     persp: state.persp, rulerSource: state.rulerSource, objectSource: state.objectSource,
     box: state.box && { ...state.box }, seed: state.seed && { ...state.seed }, lastMethod: state.lastMethod,
-    boxFromAI: state.boxFromAI, quad: state.quad, sens: $('sensitivity').value,
+    boxFromAI: state.boxFromAI, userBox: state.userBox, quad: state.quad, sens: $('sensitivity').value,
   };
 }
 function pushUndo() {
@@ -1429,7 +1485,7 @@ function undo() {
   Object.assign(state, {
     periodPx: u.periodPx, tickPx: u.tickPx, perTick: u.perTick, rulerKind: u.rulerKind, persp: u.persp,
     rulerSource: u.rulerSource, objectSource: u.objectSource, box: u.box, seed: u.seed,
-    lastMethod: u.lastMethod, boxFromAI: u.boxFromAI, quad: u.quad,
+    lastMethod: u.lastMethod, boxFromAI: u.boxFromAI, userBox: u.userBox, quad: u.quad,
   });
   setSens(parseFloat(u.sens), false);
   update();
@@ -1623,6 +1679,7 @@ function endPointer(e, cancelled) {
     if (!g.moved || !b || (b.x1 - b.x0) < 8 || (b.y1 - b.y0) < 8) { state.box = g.box0; draw(); return; }
     pushUndo();
     state.boxFromAI = false;
+    state.userBox = true;
     state.objectSource = 'your box + image analysis';
     segmentBox();
   } else if (g.type === 'pan') {
@@ -1683,6 +1740,7 @@ $('autoBtn').addEventListener('click', () => {
   state.box = { x0: W * m, y0: H * m, x1: W * (1 - m), y1: H * (1 - m) };
   state.objectName = '';
   state.boxFromAI = false;
+  state.userBox = false;
   state.objectSource = 'image analysis (whole photo)';
   segmentBox();
 });
@@ -1812,6 +1870,7 @@ function applyAI(r) {
     const pw = (b.x_max - b.x_min) * 0.04, ph = (b.y_max - b.y_min) * 0.04;
     state.box = { x0: sx(b.x_min - pw), y0: sy(b.y_min - ph), x1: sx(b.x_max + pw), y1: sy(b.y_max + ph) };
     state.boxFromAI = true;
+    state.userBox = false;
     state.objectSource = `✨ AI found “${state.objectName || 'object'}” (blue box), outline traced by image analysis`;
     msgs.push(`Object: “${state.objectName || 'unknown'}” – shown with the blue box.`);
   } else {
