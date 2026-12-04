@@ -690,9 +690,12 @@ function rulerMask() {
     const x = Math.round(a.x + d.x * t + n.x * o), y = Math.round(a.y + d.y * t + n.y * o);
     return x < 0 || y < 0 || x >= W || y >= H ? -1 : (y * W + x) * 3;
   };
-  // body color: brighter half of the pixels around the tick line
+  // body color: brighter half of the pixels on the tick line (between the
+  // ticks it is the ruler itself; further away it may already be the table
+  // when the ticks run along the ruler's edge)
   const cs = [];
-  for (let t = 0; t <= len; t += 2) for (let o = -2 * mm; o <= 2 * mm; o += 2) {
+  const oB = Math.max(1, 0.5 * mm);
+  for (let t = 0; t <= len; t += 1) for (let o = -oB; o <= oB; o += 0.5) {
     const i = px(t, o);
     if (i >= 0) cs.push([lab[i], lab[i + 1], lab[i + 2]]);
   }
@@ -1225,6 +1228,7 @@ function computeArea() {
   // convert to cm² as the main readout, plus the chosen unit
   const toCm = { cm: 1, mm: 0.1, in: 2.54 }[unit];
   const areaCm2 = area * toCm * toCm;
+  state.result = { areaCm2, maskPx: count, weightedPx: weighted, pxPerUnit, unit };   // read by bench/run.js
   const name = state.objectName ? `${state.objectName}: ` : '';
   let main = `${name}${fmt(areaCm2)} cm²`;
   if (unit === 'in') main += ` (${fmt(area)} in²)`;

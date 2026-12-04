@@ -128,8 +128,31 @@ const Ruler = (() => {
           sum += p; cnt++;
           if (p > best) { best = p; bu = u2; bv = v2; }
         }
-        const score = best / (sum / cnt);
+        const avgP = sum / cnt, score = best / avgP;
         if (score < 18) continue;
+        // thin tick marks have strong harmonics, and the whitening favours the
+        // 2nd/3rd one: if there is clear power at 1/2 or 1/3 of the frequency,
+        // that is the real tick spacing
+        const powAt = (u, v) => {
+          let m = 0;
+          for (let dv = -1; dv <= 1; dv++) for (let du = -1; du <= 1; du++) {
+            let uu = Math.round(u) + du, vv = Math.round(v) + dv;
+            if (vv < 0) { vv = -vv; uu = -uu; }
+            const rr = Math.hypot(uu, vv);
+            if (rr < T / 24 || vv >= T / 2 || Math.abs(uu) >= T / 2) continue;
+            const idx = vv * T + ((uu + T) % T);
+            m = Math.max(m, (re[idx] * re[idx] + im[idx] * im[idx]) * rr * rr);
+          }
+          return m;
+        };
+        for (let it = 0; it < 3; it++) {
+          let moved = false;
+          for (const [div, frac] of [[2, 0.12], [3, 0.06]]) {
+            if (Math.hypot(bu, bv) / div < T / 24) continue;
+            if (powAt(bu / div, bv / div) >= Math.max(frac * best, 4 * avgP)) { bu /= div; bv /= div; moved = true; break; }
+          }
+          if (!moved) break;
+        }
 
         const r = Math.hypot(bu, bv);
         tiles.push({
@@ -392,17 +415,30 @@ const Ruler = (() => {
 
   // which ticks are long? → tick size (1 mm or 5 mm) and the cm-mark phase
   function classify(L, imperial) {
-    const n = L.length;
-    if (!L || n < 12) return { perTick: 1, kind: 'unknown' };
-    const m = L.reduce((p, q) => p + q, 0) / n;
-    const z = L.map((v) => v - m);
-    const z2 = z.reduce((p, q) => p + q * q, 0) || 1;
-    const ac = (lag) => { let s = 0; for (let i = 0; i + lag < n; i++) s += z[i] * z[i + lag]; return s / z2 * n / (n - lag); };
+    const n = L ? L.length : 0;
+    if (n < 12) return { perTick: 1, kind: 'unknown' };
+    // ticks whose length could not be measured (the sampling line left the
+    // ruler, a digit, glare …) are left out instead of counting as short
+    const pos = L.filter((v) => v > 0).sort((p, q) => p - q);
+    const medL = pos[pos.length >> 1] || 0;
+    const ok = L.map((v) => v > medL * 0.4);
+    const nOk = ok.filter(Boolean).length;
+    if (nOk < 12) return { perTick: 1, kind: 'unknown' };
+    let m = 0;
+    for (let i = 0; i < n; i++) if (ok[i]) m += L[i];
+    m /= nOk;
+    const z = L.map((v, i) => (ok[i] ? v - m : 0));
+    const z2 = z.reduce((p, q) => p + q * q, 0) / nOk || 1;
+    const ac = (lag) => {
+      let s = 0, c = 0;
+      for (let i = 0; i + lag < n; i++) if (ok[i] && ok[i + lag]) { s += z[i] * z[i + lag]; c++; }
+      return c > 4 ? s / c / z2 : 0;
+    };
     const bestRes = (mod) => {
       let br = 0, bv = -Infinity;
       for (let r = 0; r < mod; r++) {
         let s = 0, c = 0;
-        for (let k = r; k < n; k += mod) { s += L[k]; c++; }
+        for (let k = r; k < n; k += mod) if (ok[k]) { s += L[k]; c++; }
         if (c && s / c > bv) { bv = s / c; br = r; }
       }
       return br;
@@ -417,7 +453,9 @@ const Ruler = (() => {
   function finish(G, line, P, opts = {}) {
     const tk = locateTicks(line.x, P);
     if (!tk || tk.count < 5) return null;
-    let cls = classify(tickLengths(G, line, tk), opts.imperial);
+    const Ls = tickLengths(G, line, tk);
+    let cls = classify(Ls, opts.imperial);
+    if (Ruler.debug) Ruler.debug.finish = { L: Ls && Ls.join(","), cls };
     // plausibility: a photo of an object with a ruler shows roughly 5 cm … 1.5 m.
     // If "5 mm ticks" would mean a much larger view, they are really 1 mm ticks
     // (tiny ticks make the long/short pattern unreliable)
@@ -478,6 +516,7 @@ const Ruler = (() => {
   // full automatic search. Coordinates returned in source-image pixels.
   function detect(G) {
     const tiles = scanTiles(G);
+    if (Ruler.debug) Ruler.debug.tiles = tiles;
     if (tiles.length < 3) return null;
     // vote: orientation (6° bins) × period (log bins)
     const AB = 30, votes = new Map();
@@ -560,6 +599,7 @@ const Ruler = (() => {
         // a faint pattern is accepted only if it is a long regular run of ticks
         if (!tk || tk.count < 15 || line.r < (tk.count >= 80 ? 0.28 : 0.5)) continue;
         const score = line.r * tk.count * Math.min(2, tk.sharp) * Math.min(4, band.iso);
+        if (Ruler.debug) Ruler.debug.push({ ang: +(ang * 180 / Math.PI).toFixed(1), per: +per.toFixed(1), P: +(line.P / SUB).toFixed(2), r: +line.r.toFixed(2), n: tk.count, sharp: +tk.sharp.toFixed(2), iso: +band.iso.toFixed(2), score: +score.toFixed(1), o: toSrc(G, line.o) });
         if (!best || score > best.score) best = { line, score };
       }
     }

@@ -1,0 +1,17 @@
+[
+ {"file": "photos/lire-note.jpg", "truth_cm2": 70.8, "box": [100, 440, 1150, 990],
+  "ruler_px_per_mm": 8.217,
+  "note": "2000 Lire banknote (Marconi, 118 x 60 mm), left one; ruler 0-21 cm read by hand: x 130 -> 1855.5"},
+ {"file": "photos/sd-sizes.jpg", "truth_cm2": 15.579, "box": [85, 890, 540, 1285],
+  "ruler_px_per_mm": 8.734,
+  "note": "Microdrive / CF type II card 42.8 x 36.4 mm. Strong perspective: 1 cm = 89.5 px at the left end, 82 px at the right end (avg 8.734 px/mm, ~8.95 near the card)"},
+ {"file": "photos/euro-cents.jpg", "truth_cm2": 3.0635, "box": [415, 50, 555, 185],
+  "ruler_px_per_mm": 6.22,
+  "note": "10 euro cent coin, 19.75 mm. The ruler is NOT in the coins' plane: it reads ~8 % larger than the coins (inherent error ~ +16 % area)"},
+ {"file": "photos/batteries.jpg", "truth_cm2": 3.1416, "box": [1495, 315, 1670, 489],
+  "ruler_px_per_mm": 6.517,
+  "note": "CR2032 coin cell, 20.0 mm, on graph paper; vertical steel ruler with 0.5 mm ticks (1 cm = 65 px)"},
+ {"file": "photos/batteries.jpg", "name": "batteries-LR44", "truth_cm2": 1.0568, "box": [1530, 195, 1640, 305],
+  "ruler_px_per_mm": 6.517, "secondary": true,
+  "note": "LR44 button cell, 11.6 mm (same photo; only the box measurement is meaningful)"}
+]
