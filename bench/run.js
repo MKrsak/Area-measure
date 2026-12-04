@@ -41,7 +41,7 @@ async function measure(page, c) {
     const r = () => ({ ...state.result });
     const auto = r();
     const pxPerMm = auto.pxPerUnit / 10 / k;         // source px per mm (unit = cm)
-    const out = { ms, auto, pxPerMm, rulerSource: state.rulerSource, quad: !!state.quad };
+    const out = { ms, auto, pxPerMm, rulerSource: state.rulerSource, quad: !!state.quad, twoRulers: !!ruler2Scale() };
     if (c.box) {
       const [x0, y0, x1, y1] = c.box;
       state.box = { x0: x0 * k, y0: y0 * k, x1: x1 * k, y1: y1 * k };
@@ -92,14 +92,16 @@ const pct = (v) => (v == null || !isFinite(v) ? '   –  ' : (v >= 0 ? '+' : '')
     const eA = res.auto.areaCm2 / t - 1;
     const eB = res.box ? res.box.areaCm2 / t - 1 : null;
     const trueScale = c.object_px_per_mm || c.ruler_px_per_mm;
-    const eS = trueScale ? res.pxPerMm / (c.ruler_px_per_mm || trueScale) - 1 : null;
+    // two rulers: the app may number them the other way round – compare with the nearer one
+    const refs = [c.ruler_px_per_mm || trueScale, c.ruler2_px_per_mm].filter(Boolean);
+    const eS = trueScale ? refs.map((r) => res.pxPerMm / r - 1).sort((p, q) => Math.abs(p) - Math.abs(q))[0] : null;
     // outline alone: app's box mask at the true object scale (work px → mm²)
     const objScale = c.object_px_per_mm;
     const mask = res.box ? res.box.maskPx : res.auto.maskPx;
     const eSeg = res.truePx ? mask / res.truePx - 1 : objScale ? mask / (objScale * res.k) ** 2 / (t * 100) - 1 : null;
     for (const [k, v] of [['auto', eA], ['box', eB], ['scale', eS], ['seg', eSeg]]) if (v != null && isFinite(v)) sum[k].push(Math.abs(v));
     console.log(c.file.slice(0, 30).padEnd(30), pct(eA), pct(eB), '|', pct(eS), pct(eSeg), '|',
-      (res.ms / 1000).toFixed(1).padStart(4) + 's', res.rulerSource.slice(0, 60));
+      (res.ms / 1000).toFixed(1).padStart(4) + 's', (res.twoRulers ? '[2 rulers] ' : '') + res.rulerSource.slice(0, 50));
     res.err = { auto: eA, box: eB, scale: eS, seg: eSeg };
   }
   const med = (a) => { const s = a.slice().sort((x, y) => x - y); return s.length ? s[s.length >> 1] : NaN; };

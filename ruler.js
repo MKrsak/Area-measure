@@ -20,7 +20,10 @@
 const Ruler = (() => {
   const T = 64;               // FFT tile size
   const MAX_SIDE = 2400;      // resolution used for ruler analysis
-  const SUB = 2;              // profile samples per pixel (fine ticks, ~3 px apart)
+  // profile samples per pixel; 4 (¼ px lag steps) only while reading very fine
+  // ticks (~2.6 px apart), where ½ px steps miss the period
+  let SUB = 2;
+  function withSub(n, fn) { const prev = SUB; SUB = n; try { return fn(); } finally { SUB = prev; } }
 
   // grayscale image; optionally only a crop of the source, scaled by `zoom`.
   // G pixel (gx, gy) ↔ source pixel (gx / scale + ox, gy / scale + oy)
@@ -297,12 +300,20 @@ const Ruler = (() => {
       const L = t1 - t0, seg = Math.max(pMax * 8, L / 3);
       const n = { x: -d.y, y: d.x };
       const ends = [];
+      const tm = (t0 + t1) / 2;
       for (const [a, b] of [[t0, t0 + seg], [t1 - seg, t1]]) {
-        const r = refineLine(G, { x: o.x + d.x * a, y: o.y + d.y * a }, d, 0, b - a, offRange, pMin, pMax);
+        let r = refineLine(G, { x: o.x + d.x * a, y: o.y + d.y * a }, d, 0, b - a, offRange, pMin, pMax);
+        let tc = (a + b) / 2;
+        // one end unreadable (far end of a tilted ruler: ticks too fine, or
+        // covered): take the middle section there instead, if it is distinct
+        if (!r && L > seg * 2.5) {
+          tc = tm;
+          r = refineLine(G, { x: o.x + d.x * (tm - seg / 2), y: o.y + d.y * (tm - seg / 2) }, d, 0, seg, offRange, pMin, pMax);
+        }
         if (!r) return null;
-        const tc = (a + b) / 2;
         ends.push({ x: o.x + d.x * tc + n.x * r.off, y: o.y + d.y * tc + n.y * r.off, tc });
       }
+      if (Math.abs(ends[1].tc - ends[0].tc) < seg) return null;
       const len = Math.hypot(ends[1].x - ends[0].x, ends[1].y - ends[0].y);
       if (len < 1) return null;
       const nd = { x: (ends[1].x - ends[0].x) / len, y: (ends[1].y - ends[0].y) / len };
@@ -516,8 +527,26 @@ const Ruler = (() => {
   // full automatic search. Coordinates returned in source-image pixels.
   // minPer: shortest tick spacing searched for (px); lower it only for a
   // full-resolution pass, where 1 mm ticks may be just 2–3 px apart
-  function detect(G, { minPer = 2.8 } = {}) {
-    const tiles = scanTiles(G, minPer);
+  // exclude: [{a, b, half}] in source px – strips to ignore (a ruler already
+  // found), so that a second call finds a second ruler. The tile scan is cached
+  // on G, so the second search costs little.
+  function detect(G, opts = {}) {
+    return withSub((opts.minPer || 2.8) < 2.8 ? 4 : 2, () => detectImpl(G, opts));
+  }
+  function detectImpl(G, { minPer = 2.8, exclude = null } = {}) {
+    G.tiles = G.tiles || {};
+    let tiles = G.tiles[minPer] || (G.tiles[minPer] = scanTiles(G, minPer));
+    if (exclude && exclude.length) {
+      const ex = exclude.map((e) => {
+        const a = toG(G, e.a), b = toG(G, e.b), L = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        return { a, d: { x: (b.x - a.x) / L, y: (b.y - a.y) / L }, L, half: e.half * G.scale + T / 2, ext: (e.ext || 0) * G.scale + T / 2 };
+      });
+      tiles = tiles.filter((t) => !ex.some((e) => {
+        const px = t.cx - e.a.x, py = t.cy - e.a.y;
+        const along = px * e.d.x + py * e.d.y, across = Math.abs(-px * e.d.y + py * e.d.x);
+        return across < e.half && along > -e.ext && along < e.L + e.ext;
+      }));
+    }
     if (Ruler.debug) Ruler.debug.tiles = tiles;
     if (tiles.length < 3) return null;
     // vote: orientation (6° bins) × period (log bins)
@@ -594,7 +623,25 @@ const Ruler = (() => {
         if (tried.has(sig)) continue;
         tried.add(sig);
         const o = { x: n.x * band.bo, y: n.y * band.bo };
-        const line = fitLine(G, o, d, t0, t1, T * 0.75, Math.max(minPer, per * 0.4), per * 1.35);
+        let line = fitLine(G, o, d, t0, t1, T * 0.75, Math.max(minPer, per * 0.4), per * 1.35);
+        if (!line) {
+          // the orientation bin is 6° wide: with tiny ticks (1 mm = 3 px, ticks
+          // 8 px long) a 2–3° error slides the profile off the ticks. Retry along
+          // the band tiles' own mean direction, through their centroid.
+          let sx = 0, sy = 0, cx = 0, cy = 0, w = 0;
+          for (const j of band.inB) {
+            const t = sel[j], wt = Math.log(t.score);
+            sx += Math.cos(2 * t.ang) * wt; sy += Math.sin(2 * t.ang) * wt;
+            cx += t.cx * wt; cy += t.cy * wt; w += wt;
+          }
+          const ang2 = Math.atan2(sy, sx) / 2;
+          cx /= w; cy /= w;
+          const d2 = { x: Math.cos(ang2), y: Math.sin(ang2) };
+          const al = band.inB.map((j) => sel[j].cx * d2.x + sel[j].cy * d2.y);
+          const c0 = cx * d2.x + cy * d2.y;
+          const o2 = { x: cx - d2.x * c0, y: cy - d2.y * c0 };
+          line = fitLine(G, o2, d2, Math.min(...al) - T, Math.max(...al) + T, T * 0.75, Math.max(minPer, per * 0.4), per * 1.35);
+        }
         if (!line) continue;
         const tk = locateTicks(line.x, line.P);
 
@@ -625,6 +672,8 @@ const Ruler = (() => {
     const L = Math.hypot(B.x - A.x, B.y - A.y);
     const d = { x: (B.x - A.x) / L, y: (B.y - A.y) / L };
     const pMax = hintPx ? Math.min(80, hintPx * G.scale * 1.35) : 64;
+    // the strip could not be zoomed enough (size limit): read fine ticks with ¼ px steps
+    return withSub(hintPx && hintPx * G.scale < 9 ? 4 : 2, () => {
     // finest ticks first; if they are too blurry, look for the 5 mm / cm ticks
     for (const [lo, hi] of [[2.8, 20], [8, 40], [16, 64]]) {
       if (lo * 1.5 > pMax) break;
@@ -636,6 +685,7 @@ const Ruler = (() => {
       if (res) return res;
     }
     return null;
+    });
   }
 
   // snap one point (source px) to the nearest tick along the ruler direction

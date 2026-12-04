@@ -364,11 +364,13 @@ def render(sc, out_dir):
     M = cv2.getPerspectiveTransform(src, np.float32(cam.project(world) * s))
     img[:] = cv2.warpPerspective(rgba, M, (W * s, H * s), flags=cv2.INTER_LINEAR)[:, :, :3]
 
-    def draw_ruler(z):
-        rt = ruler_texture(sc.get('ruler', 'wood'), sc.get('ruler_len', 200), r)
+    def draw_ruler(z, cfg=None):
+        cfg = cfg or {'ruler': sc.get('ruler', 'wood'), 'ruler_len': sc.get('ruler_len', 200),
+                      'ruler_pos': sc.get('ruler_pos', (-100, 110)), 'ruler_angle': sc.get('ruler_angle', 0)}
+        rt = ruler_texture(cfg['ruler'], cfg['ruler_len'], r)
         L_mm, W_mm = rt.shape[1] / T, rt.shape[0] / T       # exact size before any resize
-        rx, ry = sc.get('ruler_pos', (-100, 110))
-        rang = math.radians(sc.get('ruler_angle', 0))
+        rx, ry = cfg['ruler_pos']
+        rang = math.radians(cfg['ruler_angle'])
         # far away (t-shirt photos) the ruler is drawn much smaller than its texture:
         # shrink it first with area averaging, as optics would, instead of letting
         # the warp alias the thin tick marks into a moiré
@@ -387,7 +389,7 @@ def render(sc, out_dir):
         a = warped[:, :, 3:4].astype(np.float32) / 255
         img[:] = img * (1 - a) + warped[:, :, :3] * a
         d = (math.cos(rang), math.sin(rang))
-        mid = sc.get('ruler_len', 200) / 2
+        mid = cfg['ruler_len'] / 2
         X, Y = rx + d[0] * mid, ry + d[1] * mid
         return cam.scale_at(X, Y, z, d)
 
@@ -395,6 +397,12 @@ def render(sc, out_dir):
     ruler_scale = None
     if not sc.get('ruler_on_object'):
         ruler_scale = draw_ruler(ruler_thick)
+    # optional second ruler on the table (e.g. the other axis, opposite corner)
+    ruler2_scale = None
+    if sc.get('ruler2'):
+        c2 = sc['ruler2']
+        ruler2_scale = draw_ruler(ruler_thick, {'ruler': c2.get('style', 'wood'), 'ruler_len': c2.get('len', 300),
+                                 'ruler_pos': c2['pos'], 'ruler_angle': c2.get('angle', 90)})
     # object: visible side faces (thick objects), then the top face
     if h_obj > 1:
         n = len(world_poly)
@@ -440,6 +448,7 @@ def render(sc, out_dir):
         'box': [round(float(v), 1) for v in (x0 - m, y0 - m, x1 + m, y1 + m)],
         'outline': [[round(float(x), 1), round(float(y), 1)] for x, y in top_img[::max(1, len(top_img) // 180)]],
         'ruler_px_per_mm': round(ruler_scale, 4),
+        **({'ruler2_px_per_mm': round(ruler2_scale, 4)} if ruler2_scale else {}),
         'object_px_per_mm': round(cam.scale_at(ox, oy, h_obj, (1, 0)), 4),
         'note': sc.get('note', ''), 'synthetic': True,
     }
@@ -499,6 +508,21 @@ SCENES = [
          table='floor', table_mm=(1500, 1800), height=3, shadow=1.5, side_color=(130, 22, 30), D=2000, zoom=2,
          obj_pos=(0, 0), ruler='wood', ruler_len=300, ruler_on_object=True, ruler_pos=(-150, 30), seed=14,
          note='red t-shirt, ruler lying across the shirt, photo from standing height with 2x zoom'),
+] + [
+    # two rulers: one along x (bottom left), one along y (top right), phone tilted more and more
+    dict(name=f't{5 + i:02d}-tshirt-2rulers-{lab}', obj='tshirt', size=(500, 700),
+         print={'colour': (150, 152, 156), 'print': ((180, 30, 40), '42', (240, 240, 240))},
+         table='carpet', table_mm=(1500, 1800), height=3, shadow=1.5, side_color=(110, 110, 114),
+         D=1000, zoom=1, pitch=p, roll=q, obj_pos=(0, -40),
+         ruler='tape', ruler_len=300, ruler_pos=(-470, 400),
+         ruler2=dict(style='wood', len=300, pos=(420, -460), angle=90), seed=15 + i,
+         note=f'grey t-shirt, two rulers in opposite corners, phone tilted {lab}')
+    for i, (p, q, lab) in enumerate([(0, 0, 'level'), (6, 0, 'pitch6'), (6, 4, 'pitch6-roll4'), (10, 8, 'pitch10-roll8')])
+] + [
+    dict(name='s17-book-2rulers-tilt10', obj='rect', size=(240, 170), print='photo', table='paper', height=0.5,
+         pitch=8, roll=6, D=700, table_mm=(700, 800), ruler_pos=(-165, 150), ruler_len=150,
+         ruler2=dict(style='wood', len=150, pos=(150, -225), angle=90),
+         note='book, phone tilted 10 deg, two rulers (as s08 + 2nd ruler)'),
 ]
 
 

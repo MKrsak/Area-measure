@@ -89,7 +89,7 @@ function loadImage(src) {
     feat: blurLab(toFeat(data, W, H), W, H),
     mask: new Uint8Array(W * H),
     maskCanvas: document.createElement('canvas'),
-    seed: null, objectName: '', src, G: null, userBox: false, periodPx: 0, tickPx: 0, perTick: 1, persp: null, gmag: null, quad: null,
+    seed: null, objectName: '', src, G: null, userBox: false, ruler2: null, periodPx: 0, tickPx: 0, perTick: 1, persp: null, gmag: null, quad: null,
     rulerSource: 'not set – place the red handles on the ruler', boxFromAI: false,
     objectSource: 'image analysis (whole photo)',
   });
@@ -145,25 +145,28 @@ const imperial = () => $('unit').value === 'in';
 const maxSide = () => Math.max(state.src.width, state.src.height);
 
 // assumes 1 mm ticks (metric) or 1/16 in ticks (inch)
-function setLengthFromTicks(n) {
+function lenFromTicks(n) {
   const unit = $('unit').value;
-  const v = unit === 'in' ? n / 16 : unit === 'mm' ? n : n / 10;
-  $('rulerLen').value = +v.toFixed(4);
+  return +(unit === 'in' ? n / 16 : unit === 'mm' ? n : n / 10).toFixed(4);
 }
+function setLengthFromTicks(n) { $('rulerLen').value = lenFromTicks(n); }
 
 async function findRulerAuto() {
   setBusy('📏 Reading the ruler tick marks…');
   await nextFrame();
   try {
     // 1. rough location on a reduced image, 2. zoom in on it at full resolution
-    let coarse = Ruler.detect(gray());
+    state.ruler2 = null;
+    let G = gray(), minPer = 2.8;
+    let coarse = Ruler.detect(G);
     // big objects (a t-shirt) are shot from ~1 m: the 1 mm ticks are then only
     // 2–3 px apart in the photo and vanish in the reduced image – look again at
     // full resolution (capped, so huge 48 MP photos stay manageable)
     if (!coarse && maxSide() > 2400 * 1.2) {
       setBusy('🔍 Looking closer for the ruler…');
       await nextFrame();
-      coarse = Ruler.detect(Ruler.makeGray(state.src, null, Math.min(1, 4200 / maxSide())), { minPer: 2.2 });
+      G = Ruler.makeGray(state.src, null, Math.min(1, 4200 / maxSide())); minPer = 2.2;
+      coarse = Ruler.detect(G, { minPer });
     }
     let res = null;
     if (coarse) {
@@ -173,8 +176,15 @@ async function findRulerAuto() {
         { hintPx: coarse.tickPx, half: Math.max(15, coarse.tickPx * 4), imperial: imperial() });
     }
     res = res || coarse;
-    if (res) applyRuler(res, 'Found automatically');
-    else state.rulerSource = 'ruler not found automatically – drag the red line roughly onto the ruler (it zooms in and reads the ticks), or set the handles and length by hand';
+    if (res) {
+      applyRuler(res, 'Found automatically');
+      if (res.kind !== 'unknown') {
+        setBusy('📏 Looking for a second ruler…');
+        await nextFrame();
+        const r2 = findSecondRuler(G, minPer, res);
+        if (r2) applyRuler2(r2, 'found automatically');
+      }
+    } else state.rulerSource = 'ruler not found automatically – drag the red line roughly onto the ruler (it zooms in and reads the ticks), or set the handles and length by hand';
   } catch (err) {
     console.error(err);
     state.rulerSource = `ruler detection failed (${err && err.message ? err.message : err}) – place the handles by hand`;
@@ -182,6 +192,81 @@ async function findRulerAuto() {
   setBusy('');
   resegment();
   if (rulerOnObject()) resegment();
+}
+
+/* A second ruler (e.g. one along x in one corner, one along y in the opposite
+   corner) shows how the scale changes across the photo when the phone is
+   tilted: the scale is interpolated between the two rulers, so the tilt
+   errors on both sides cancel. A straight ruler alone cannot see a tilt
+   across its own direction. */
+function findSecondRuler(G, minPer, r1) {
+  const mm = r1.periodPx, len1 = Math.hypot(r1.b.x - r1.a.x, r1.b.y - r1.a.y);
+  const exclude = [{ a: r1.a, b: r1.b, half: 40 * mm, ext: len1 * 0.25 + 20 * mm }];
+  let c = Ruler.detect(G, { minPer, exclude });
+  // the 2nd ruler may be farther away (smaller ticks) than the 1st: if the 1st
+  // was already close to the limit in the reduced image, look at full resolution
+  if (!c && G.scale < 0.9 && mm * G.scale * 0.75 < 3 && maxSide() > 2400 * 1.2) {
+    const s = Math.min(1, 4200 / maxSide());
+    c = Ruler.detect(Ruler.makeGray(state.src, null, s), { minPer: 2.2, exclude });
+  }
+  if (!c) return null;
+  const res = Ruler.zoomRefine(state.src, c.a, c.b, { hintPx: c.tickPx, half: Math.max(15, c.tickPx * 4), imperial: imperial() }) || c;
+  return plausibleSecond(res, r1) ? res : null;
+}
+
+function plausibleSecond(r2, r1) {
+  if (r2.kind === 'unknown' || r2.ticks < (imperial() ? 48 : 50)) return false;   // ≥ 5 cm of clear ticks
+  const q = r2.periodPx / r1.periodPx;
+  if (q < 0.6 || q > 1.67) return false;           // not on the same surface (a strong tilt alone gives ±30 %)
+  // not the first ruler again (its other end, beyond an object lying on it)
+  const L = Math.hypot(r1.b.x - r1.a.x, r1.b.y - r1.a.y) || 1;
+  const d = { x: (r1.b.x - r1.a.x) / L, y: (r1.b.y - r1.a.y) / L };
+  const m = { x: (r2.a.x + r2.b.x) / 2 - r1.a.x, y: (r2.a.y + r2.b.y) / 2 - r1.a.y };
+  const across = Math.abs(-m.x * d.y + m.y * d.x);
+  const L2 = Math.hypot(r2.b.x - r2.a.x, r2.b.y - r2.a.y) || 1;
+  const cos = Math.abs(((r2.b.x - r2.a.x) * d.x + (r2.b.y - r2.a.y) * d.y) / L2);
+  return !(across < 40 * r1.periodPx && cos > Math.cos(Math.PI / 18));
+}
+
+function applyRuler2(res, how) {
+  const k = srcToWork();
+  state.ruler2 = {
+    a: { x: res.a.x * k, y: res.a.y * k }, b: { x: res.b.x * k, y: res.b.y * k },
+    periodPx: res.periodPx * k, tickPx: res.tickPx * k, perTick: res.perTick, kind: res.kind,
+    source: `${how}: ${res.kind} ticks, ${res.tickPx.toFixed(1)} px apart`,
+  };
+}
+
+// 2nd ruler usable? → its length (current unit) and px per unit
+function ruler2Scale() {
+  const r = state.ruler2;
+  if (!r || !r.tickPx || r.kind === 'unknown') return null;
+  const px = Math.hypot(r.b.x - r.a.x, r.b.y - r.a.y);
+  const n = Math.round(px / r.tickPx) * (r.perTick || 1);
+  if (px < 10 || n < 1) return null;
+  const len = lenFromTicks(n);
+  return { len, px, pxPerUnit: px / len, mid: { x: (r.a.x + r.b.x) / 2, y: (r.a.y + r.b.y) / 2 } };
+}
+
+// the user moved the 2nd ruler: snap a handle to a tick, or read the ticks along the line
+function ruler2AfterUserMove(d) {
+  const r = state.ruler2, k = srcToWork();
+  const toSrc = (p) => ({ x: p.x / k, y: p.y / k });
+  try {
+    if (d.type === 'handle' && r.tickPx) {
+      const other = d.h === r.a ? r.b : r.a;
+      const s = Ruler.snap(state.src, toSrc(d.h), toSrc(other), r.tickPx / k);
+      d.h.x = s.x * k; d.h.y = s.y * k;
+      r.source = 'handle snapped to the nearest tick';
+      return;
+    }
+    const res = Ruler.zoomRefine(state.src, toSrc(r.a), toSrc(r.b), { half: Math.max(15, maxSide() * 0.015), imperial: imperial() });
+    if (res && res.kind !== 'unknown') applyRuler2(res, 'ticks read along your line');
+    else Object.assign(r, { tickPx: 0, kind: 'unknown', source: 'no clear 1 mm / 5 mm ticks along the amber line – drag it onto the second ruler' });
+  } catch (err) {
+    console.error(err);
+    r.tickPx = 0; r.source = 'reading the ticks failed';
+  }
 }
 
 // A ruler lying on the object (and hanging over its edge) is only flat and at
@@ -484,7 +569,11 @@ function segmentBox(shadowMode = 2) {
   // 6. pick the most "obvious" component: large and near the box center
   const local = { x0: hint.x0 - x0, y0: hint.y0 - y0, x1: hint.x1 - x0, y1: hint.y1 - y0 };
   let comp = bestComponent(fg, bw, bh, state.boxFromAI ? local : null);
-  if (!comp) { state.mask.fill(0); update(); return; }
+  if (!comp) {
+    if (shadowMode) return segmentBox(shadowMode - 1);
+    if (grabCutFallback(0, bw, bh)) return;
+    state.mask.fill(0); update(); return;
+  }
 
   fillHoles(comp, bw, bh);
   // edges/closing make the outline a few px too fat: in a thin band along the
@@ -503,22 +592,7 @@ function segmentBox(shadowMode = 2) {
   let cnt = 0;
   for (const v of comp) cnt += v;
   if (shadowMode && cnt < bw * bh * 0.01) return segmentBox(shadowMode - 1);
-  // still just a speck: the object is probably as bright as the background and
-  // has its colour (a white t-shirt on a white sheet), which the light/shadow
-  // logic above takes for background – let GrabCut look at the whole box
-  if (!state.boxFromAI && cnt < bw * bh * 0.002) {
-    const before = state.objectSource, bgLike = state.bgLike;
-    segmentGrabCut();
-    let n = 0;
-    for (const v of state.mask) n += v;
-    if (n > Math.max(cnt * 5, bw * bh * 0.002)) {
-      state.objectSource = before.replace(/ · straightened.*$/, '') + ' · colour models (GrabCut)' +
-        (state.quad ? ' · straightened to a rectangle' : '');
-      return;
-    }
-    state.objectSource = before;
-    state.bgLike = bgLike;
-  }
+  if (grabCutFallback(cnt, bw, bh)) return;
 
   state.mask.fill(0);
   for (let y = 0; y < bh; y++)
@@ -538,6 +612,26 @@ function segmentBox(shadowMode = 2) {
     }
   }
   update();
+}
+
+// Auto analysis found nothing or just a speck: the object is probably as bright
+// as the background and has its colour (a white t-shirt on a white sheet),
+// which the light/shadow logic takes for background – let GrabCut look at the
+// whole box. Returns true if its result was kept.
+function grabCutFallback(cnt, bw, bh) {
+  if (state.boxFromAI || cnt >= bw * bh * 0.002) return false;
+  const before = state.objectSource, bgLike = state.bgLike;
+  segmentGrabCut();
+  let n = 0;
+  for (const v of state.mask) n += v;
+  if (n > Math.max(cnt * 5, bw * bh * 0.002)) {
+    state.objectSource = before.replace(/ · straightened.*$/, '') + ' · colour models (GrabCut)' +
+      (state.quad ? ' · straightened to a rectangle' : '');
+    return true;
+  }
+  state.objectSource = before;
+  state.bgLike = bgLike;
+  return false;
 }
 
 // A box drawn by the user: GrabCut (colour models + graph cut, see grabcut.js).
@@ -764,14 +858,28 @@ function fitLine(ps) {
 // Pixels of the ruler/tape body: walk across the ruler from the tick line
 // while pixels look like the ruler (its body color, or dark ticks/digits),
 // and along it beyond the detected ticks.
+// strip(s) covered by the ruler(s); with two rulers the combined mask keeps
+// the single strips in .parts (for fillUnderRuler)
 function rulerMask(tight = false) {
-  if (!state.periodPx || !state.ruler) return null;
+  const one = rulerMaskOne({ a: state.ruler.a, b: state.ruler.b, periodPx: state.periodPx }, tight);
+  const r2 = state.ruler2 && state.ruler2.periodPx ? rulerMaskOne(state.ruler2, tight) : null;
+  if (!r2) return one;
+  if (!one) return r2;
+  const m = new Uint8Array(one.length);
+  for (let i = 0; i < m.length; i++) m[i] = one[i] | r2[i];
+  m.geom = one.geom;
+  m.parts = [one, r2];
+  return m;
+}
+
+function rulerMaskOne(R, tight) {
+  if (!R.periodPx || !R.a) return null;
   const { W, H, lab } = state;
-  const { a, b } = state.ruler;
+  const { a, b } = R;
   const len = Math.hypot(b.x - a.x, b.y - a.y);
   if (len < 10) return null;
   const d = { x: (b.x - a.x) / len, y: (b.y - a.y) / len }, n = { x: -d.y, y: d.x };
-  const mm = state.periodPx;
+  const mm = R.periodPx;
   const px = (t, o) => {
     const x = Math.round(a.x + d.x * t + n.x * o), y = Math.round(a.y + d.y * t + n.y * o);
     return x < 0 || y < 0 || x >= W || y >= H ? -1 : (y * W + x) * 3;
@@ -844,6 +952,7 @@ function rulerMask(tight = false) {
 // The ruler may lie ON the object (best for thick objects): where the object
 // continues on both sides of the ruler strip, the strip belongs to the object.
 function fillUnderRuler(comp, rm, x0, y0, bw, bh) {
+  if (rm.parts) { for (const p of rm.parts) fillUnderRuler(comp, p, x0, y0, bw, bh); return; }
   const { W, H } = state, g = rm.geom, gap = 4;
   const inRm = (X, Y) => {
     const x = Math.round(X), y = Math.round(Y);
@@ -1297,8 +1406,29 @@ function computeArea() {
   // changes along its direction; every object pixel is weighted with the
   // scale at its own position (relative to the scale between the handles).
   let weighted = count, tiltNote = '';
-  const P = state.persp;
-  if (P && count) {
+  const P = state.persp, r2 = ruler2Scale();
+  if (r2) {
+    // two rulers: the scale changes linearly from one to the other (a tilted
+    // plane); every object pixel gets the scale interpolated at its position
+    const s1 = pxPerUnit, s2 = r2.pxPerUnit, W = state.W;
+    const m1 = { x: (ruler.a.x + ruler.b.x) / 2, y: (ruler.a.y + ruler.b.y) / 2 };
+    const dx = r2.mid.x - m1.x, dy = r2.mid.y - m1.y, L2 = dx * dx + dy * dy;
+    const apart = Math.sqrt(L2) > 0.15 * Math.max(W, state.H);   // too close: just average
+    weighted = 0;
+    for (let i = 0; i < mask.length; i++) if (mask[i]) {
+      let sc = Math.sqrt(s1 * s2);
+      if (apart) {
+        const t = Math.max(-0.5, Math.min(1.5, ((i % W - m1.x) * dx + (((i / W) | 0) - m1.y) * dy) / L2));
+        sc = Math.max(0.5 * Math.min(s1, s2), s1 + (s2 - s1) * t);
+      }
+      const r = s1 / sc;
+      weighted += r * r;
+    }
+    const diff = (s2 / s1 - 1) * 100;
+    tiltNote = ` · 2nd ruler (${state.ruler2.source}): ${r2.len} ${unit} = ${r2.px.toFixed(0)} px, ` +
+      `scale ${diff >= 0 ? '+' : ''}${diff.toFixed(1)} % vs. the 1st` +
+      (Math.abs(diff) >= 0.5 ? (apart ? ' → tilt corrected between the rulers' : ' → averaged (rulers close together)') : ' → no tilt');
+  } else if (P && count) {
     const f = (x, y) => Math.min(2, Math.max(0.5, 1 + P.rel * ((x - P.cx) * P.dx + (y - P.cy) * P.dy)));
     const fm = f((ruler.a.x + ruler.b.x) / 2, (ruler.a.y + ruler.b.y) / 2);
     weighted = 0;
@@ -1310,6 +1440,7 @@ function computeArea() {
     const change = Math.abs(P.rel) * rulerPx * 100;
     if (change >= 0.5) tiltNote = ` · tilt corrected (scale changes ${change.toFixed(1)} % along the ruler)`;
   }
+  if (state.ruler2 && !r2) tiltNote += ` · 2nd ruler not used: ${state.ruler2.source}`;
   const area = weighted / (pxPerUnit * pxPerUnit);
   // convert to cm² as the main readout, plus the chosen unit
   const toCm = { cm: 1, mm: 0.1, in: 2.54 }[unit];
@@ -1326,6 +1457,7 @@ function computeArea() {
   const t = state.captureTilt;
   $('srcPhotoRow').hidden = t == null;
   if (t != null) $('srcPhoto').textContent = `taken with the level camera, ${t.toFixed(1)}° off level` + (t > 2 ? ' – tilted, the result may be less accurate' : '');
+  $('ruler2Btn').textContent = state.ruler2 ? '✕ Remove 2nd ruler' : '➕ 2nd ruler (tilt correction)';
   $('srcRuler').textContent = `${state.rulerSource} → ${len} ${unit} = ${rulerPx.toFixed(0)} px${tiltNote}`;
 }
 
@@ -1415,27 +1547,34 @@ function draw() {
     ctx.restore();
   }
 
-  // ruler
-  ctx.save();
-  ctx.lineWidth = 3 * ui;
-  ctx.strokeStyle = '#ff5252';
-  ctx.beginPath(); ctx.moveTo(ruler.a.x, ruler.a.y); ctx.lineTo(ruler.b.x, ruler.b.y); ctx.stroke();
-  for (const p of [ruler.a, ruler.b]) {
-    ctx.beginPath(); ctx.arc(p.x, p.y, 13 * ui, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255,82,82,.22)'; ctx.fill();
-    ctx.lineWidth = 2 * ui; ctx.stroke();
-    ctx.beginPath(); ctx.arc(p.x, p.y, 1.5 * ui, 0, Math.PI * 2);
-    ctx.fillStyle = '#ff5252'; ctx.fill();
+  // ruler(s): 1st red, 2nd amber
+  const drawRuler = (r, col, fill, label) => {
+    ctx.save();
+    ctx.lineWidth = 3 * ui;
+    ctx.strokeStyle = col;
+    ctx.beginPath(); ctx.moveTo(r.a.x, r.a.y); ctx.lineTo(r.b.x, r.b.y); ctx.stroke();
+    for (const p of [r.a, r.b]) {
+      ctx.beginPath(); ctx.arc(p.x, p.y, 13 * ui, 0, Math.PI * 2);
+      ctx.fillStyle = fill; ctx.fill();
+      ctx.lineWidth = 2 * ui; ctx.stroke();
+      ctx.beginPath(); ctx.arc(p.x, p.y, 1.5 * ui, 0, Math.PI * 2);
+      ctx.fillStyle = col; ctx.fill();
+    }
+    ctx.font = `bold ${14 * ui}px system-ui, sans-serif`;
+    const mx = (r.a.x + r.b.x) / 2, my = (r.a.y + r.b.y) / 2 - 14 * ui;
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(0,0,0,.6)';
+    ctx.fillRect(mx - tw / 2 - 5 * ui, my - 13 * ui, tw + 10 * ui, 19 * ui);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+    ctx.fillText(label, mx, my);
+    ctx.restore();
+  };
+  const two = !!state.ruler2;
+  drawRuler(ruler, '#ff5252', 'rgba(255,82,82,.22)', `${two ? '① ' : ''}${$('rulerLen').value} ${$('unit').value}`);
+  if (two) {
+    const r2 = ruler2Scale();
+    drawRuler(state.ruler2, '#ffb300', 'rgba(255,179,0,.22)', r2 ? `② ${r2.len} ${$('unit').value}` : '② ?');
   }
-  const label = `${$('rulerLen').value} ${$('unit').value}`;
-  ctx.font = `bold ${14 * ui}px system-ui, sans-serif`;
-  const mx = (ruler.a.x + ruler.b.x) / 2, my = (ruler.a.y + ruler.b.y) / 2 - 14 * ui;
-  const tw = ctx.measureText(label).width;
-  ctx.fillStyle = 'rgba(0,0,0,.6)';
-  ctx.fillRect(mx - tw / 2 - 5 * ui, my - 13 * ui, tw + 10 * ui, 19 * ui);
-  ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
-  ctx.fillText(label, mx, my);
-  ctx.restore();
 
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   // magnifier while dragging a ruler handle
@@ -1471,7 +1610,7 @@ function drawLoupe(p, css) {
 /* ------------------------------------------------------------ interaction */
 
 const hints = {
-  move: 'Pinch or use ＋/－ to zoom, drag to move the zoomed photo. The ruler moves only when you grab a red handle or the red line. Use Outline －/＋ to shrink or grow the selected area step by step.',
+  move: 'Pinch or use ＋/－ to zoom, drag to move the zoomed photo. A ruler moves only when you grab its handle or line (red = 1st, amber = 2nd ruler). Use Outline －/＋ to shrink or grow the selected area step by step.',
   fix: 'Paint over parts to remove from the area (e.g. a shadow) – or switch to Add and paint parts that are missing. Zoom in for precision; ↶ undoes.',
   box: 'Drag a rectangle around the object. Everything outside is ignored. Two fingers zoom/move.',
   seed: 'Tap on the object. The connected area of similar color is selected. Dragging moves the zoomed photo.',
@@ -1493,6 +1632,7 @@ const undoStack = [];
 function snapshot() {
   return {
     mask: state.mask.slice(), ruler: { a: { ...state.ruler.a }, b: { ...state.ruler.b } },
+    ruler2: state.ruler2 && { ...state.ruler2, a: { ...state.ruler2.a }, b: { ...state.ruler2.b } },
     len: $('rulerLen').value, unit: $('unit').value, auto: $('autoScale').checked,
     periodPx: state.periodPx, tickPx: state.tickPx, perTick: state.perTick, rulerKind: state.rulerKind,
     persp: state.persp, rulerSource: state.rulerSource, objectSource: state.objectSource,
@@ -1510,7 +1650,7 @@ function undo() {
   const u = undoStack.pop();
   $('undoBtn').disabled = !undoStack.length;
   if (!u) return;
-  state.mask = u.mask; state.ruler = u.ruler;
+  state.mask = u.mask; state.ruler = u.ruler; state.ruler2 = u.ruler2;
   $('rulerLen').value = u.len; $('unit').value = u.unit; $('autoScale').checked = u.auto;
   Object.assign(state, {
     periodPx: u.periodPx, tickPx: u.tickPx, perTick: u.perTick, rulerKind: u.rulerKind, persp: u.persp,
@@ -1620,7 +1760,7 @@ canvas.addEventListener('pointerdown', (e) => {
   if (pointers.size === 2) {
     // second finger: drop what the first finger started (nothing was applied yet)
     if (gesture && gesture.type === 'handle') Object.assign(gesture.h, gesture.h0);
-    if (gesture && gesture.type === 'line') { state.ruler.a = gesture.a0; state.ruler.b = gesture.b0; }
+    if (gesture && gesture.type === 'line') { gesture.r.a = gesture.a0; gesture.r.b = gesture.b0; }
     if (gesture && gesture.type === 'box') state.box = gesture.box0;
     startPinch();
     draw();
@@ -1628,15 +1768,25 @@ canvas.addEventListener('pointerdown', (e) => {
   }
   if (pointers.size > 2) return;
   const p = toWork(e), c = toCanvas(e), ui = cssPx() / view.s;
-  const { a, b } = state.ruler;
-  const da = Math.hypot(p.x - a.x, p.y - a.y), db = Math.hypot(p.x - b.x, p.y - b.y);
-  if (state.mode === 'move' && Math.min(da, db) < 26 * ui) {
-    const h = da < db ? a : b;
+  // nearest ruler handle / line (1st or 2nd ruler)
+  let hit = null, line = null;
+  for (const r of [state.ruler, state.ruler2]) {
+    if (!r) continue;
+    for (const h of [r.a, r.b]) {
+      const dh = Math.hypot(p.x - h.x, p.y - h.y);
+      if (dh < 26 * ui && (!hit || dh < hit.d)) hit = { r, h, d: dh };
+    }
+    const dl = distToSegment(p, r.a, r.b).d;
+    if (dl < 14 * ui && (!line || dl < line.d)) line = { r, d: dl };
+  }
+  if (state.mode === 'move' && hit) {
+    const h = hit.h;
     pushUndo();
-    gesture = { type: 'handle', h, h0: { ...h }, off: { x: h.x - p.x, y: h.y - p.y } };
-  } else if (state.mode === 'move' && distToSegment(p, a, b).d < 14 * ui) {
+    gesture = { type: 'handle', r: hit.r, h, h0: { ...h }, off: { x: h.x - p.x, y: h.y - p.y } };
+  } else if (state.mode === 'move' && line) {
+    const { a, b } = line.r;
     pushUndo();
-    gesture = { type: 'line', start: p, a0: { ...a }, b0: { ...b } };
+    gesture = { type: 'line', r: line.r, start: p, a0: { ...a }, b0: { ...b } };
   } else if (state.mode === 'fix') {
     gesture = { type: 'brush', pts: [p], r: BRUSH[brush.size].r * ui };
   } else if (state.mode === 'box') {
@@ -1670,8 +1820,8 @@ canvas.addEventListener('pointermove', (e) => {
     computeArea();
   } else if (g.type === 'line') {
     const dx = p.x - g.start.x, dy = p.y - g.start.y;
-    state.ruler.a = { x: clampX(g.a0.x + dx), y: clampY(g.a0.y + dy) };
-    state.ruler.b = { x: clampX(g.b0.x + dx), y: clampY(g.b0.y + dy) };
+    g.r.a = { x: clampX(g.a0.x + dx), y: clampY(g.a0.y + dy) };
+    g.r.b = { x: clampX(g.b0.x + dx), y: clampY(g.b0.y + dy) };
   } else if (g.type === 'brush') {
     g.pts.push(p);
   } else if (g.type === 'box') {
@@ -1721,7 +1871,7 @@ function endPointer(e, cancelled) {
       segmentSeed();
     } else draw();
   } else {                                        // handle / line
-    rulerAfterUserMove(g);
+    if (g.r && g.r === state.ruler2) ruler2AfterUserMove(g); else rulerAfterUserMove(g);
     update();
   }
 }
@@ -1744,6 +1894,41 @@ $('unit').addEventListener('change', () => {
 });
 $('autoScale').addEventListener('change', () => {
   if (autoScale() && state.W) { pushUndo(); rulerAfterUserMove({ type: 'line' }); update(); }
+});
+// 2nd ruler by hand: search for it; if not found, put an amber line into the
+// corner opposite the 1st ruler, to be dragged onto the second ruler
+$('ruler2Btn').addEventListener('click', async () => {
+  if (!state.W) return;
+  pushUndo();
+  if (state.ruler2) { state.ruler2 = null; update(); return; }
+  const k = srcToWork(), r = state.ruler;
+  if (state.periodPx && state.rulerKind !== 'unknown') {
+    setBusy('📏 Looking for a second ruler…');
+    await nextFrame();
+    try {
+      const mmSrc = state.periodPx / k, big = mmSrc < 4 && maxSide() > 2400 * 1.2;
+      const G = big ? Ruler.makeGray(state.src, null, Math.min(1, 4200 / maxSide())) : gray();
+      const res = findSecondRuler(G, big ? 2.2 : 2.8,
+        { a: { x: r.a.x / k, y: r.a.y / k }, b: { x: r.b.x / k, y: r.b.y / k }, periodPx: mmSrc });
+      if (res) applyRuler2(res, 'found automatically');
+    } catch (err) { console.error(err); }
+    setBusy('');
+  }
+  if (!state.ruler2) {
+    const { W, H } = state;
+    const L = Math.hypot(r.b.x - r.a.x, r.b.y - r.a.y) || 1;
+    const d = { x: -(r.b.y - r.a.y) / L, y: (r.b.x - r.a.x) / L };          // perpendicular to the 1st
+    const c = { x: Math.max(0.12 * W, Math.min(0.88 * W, W - (r.a.x + r.b.x) / 2)),
+                y: Math.max(0.12 * H, Math.min(0.88 * H, H - (r.a.y + r.b.y) / 2)) };
+    const h = 0.15 * Math.min(W, H);
+    state.ruler2 = {
+      a: { x: c.x - d.x * h, y: c.y - d.y * h }, b: { x: c.x + d.x * h, y: c.y + d.y * h },
+      periodPx: 0, tickPx: 0, perTick: 1, kind: 'unknown',
+      source: 'not found – drag the amber line onto the second ruler (it reads the ticks there)',
+    };
+    setMode('move');
+  }
+  resegment();
 });
 $('rulerBtn').addEventListener('click', async () => {
   if (!state.W) return;

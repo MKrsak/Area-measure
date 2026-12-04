@@ -10,7 +10,9 @@ Measures how far the app's area is from the true area, on
   t-shirts (chest 50–52 cm, length 70–72 cm, fabric texture, wrinkles, seams,
   rolled edges) shot from ~1 m: no real t-shirt photo with a known area exists
   (size charts give chest width and length, not the silhouette area), so the
-  outline polygon's exact area is the truth.
+  outline polygon's exact area is the truth. `t05`–`t08` and `s17` add a second
+  ruler in the opposite corner and tilt the phone more and more (`[2 rulers]`
+  in the output when the app used both).
 
 ```sh
 pip install opencv-python-headless numpy pillow

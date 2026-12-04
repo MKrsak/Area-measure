@@ -16,6 +16,7 @@ You can always correct the result: drag the red line roughly onto the ruler (it 
 With a box around the object, flat objects photographed from above come out within ~1 % (median 0.3 % for the outline, ruler scale ≈ 0.0 %).
 What remains is physics, not detection: every 1° of camera tilt across the ruler costs ~0.7 % of area, and an object that is thicker than the ruler is high
 appears too large (3 cm at 55 cm distance: +11 %) – lay the ruler on top of thick objects.
+**Two rulers** (optional): put one ruler along x in one corner and another along y in the opposite corner. The app finds both and interpolates the scale between them, which cancels the tilt error that a single ruler cannot see (tilt across its own direction): a t-shirt shot with the phone 6° off level measures −1 % instead of +11 %. The second ruler can also be placed by hand (➕ 2nd ruler, amber line).
 Big flat objects work too: t-shirts photographed from ~1 m (1 mm ticks only ~3 px apart – the app then searches the full-resolution photo) measure within ~1 % when the phone is held level.
 
 **Hosting:** plain static files (`index.html`, `app.js`, `ruler.js`, `grabcut.js`, `camera.js`, `style.css`) – served by GitHub Pages, no build step.
