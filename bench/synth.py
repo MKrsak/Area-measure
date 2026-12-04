@@ -75,6 +75,9 @@ def warp_layer(img, rgba, x0, y0, z, cam, scale):
 
 def fill_poly(img, pts, color, scale, alpha=1.0):
     pts = np.round(np.asarray(pts) * scale * 16).astype(np.int32)
+    if alpha >= 1:                          # opaque: draw in place (no full-frame copy)
+        cv2.fillPoly(img, [pts], color, lineType=cv2.LINE_AA, shift=4)
+        return
     layer = img.copy()
     cv2.fillPoly(layer, [pts], color, lineType=cv2.LINE_AA, shift=4)
     img[:] = img * (1 - alpha) + layer * alpha
@@ -115,6 +118,21 @@ def table_texture(kind, wmm, hmm, rng):
             L = (10 + rng.random() * 15) * t
             d.line([(x, y), (x + L * math.cos(a), y + L * math.sin(a))], fill=(110, 85, 60), width=int(1.2 * t))
         img = np.asarray(im).astype(np.float32)
+    elif kind == 'floor':                   # light oak floor boards, 140 mm wide, dark joints
+        yy, xx = np.mgrid[0:h, 0:w] / t
+        g = np.sin(xx * 0.25 + 4 * smooth_noise(h, w, 200, rng)) * 0.5 + 0.5
+        img = np.stack([182 + 30 * g, 140 + 24 * g, 96 + 16 * g], -1).astype(np.float32)
+        board = (yy // 140).astype(int)
+        img *= (0.92 + 0.16 * rng.random(board.max() + 1)[board])[..., None]
+        img[(yy % 140) < 1.2] *= 0.55
+        off = rng.random(board.max() + 1)[board] * 900
+        img[((xx + off) % 900) < 1.2] *= 0.6
+        img += (rng.random((h, w, 1)) - 0.5) * 10
+    elif kind == 'sheet':                   # pale grey-white bed sheet with soft folds
+        img = np.ones((h, w, 3), np.float32) * np.array([228, 230, 234], np.float32)
+        f = smooth_noise(h, w, 90 * t, rng) * 0.6 + smooth_noise(h, w, 25 * t, rng) * 0.4
+        img *= (0.9 + 0.14 * f)[..., None]
+        img += (rng.random((h, w, 1)) - 0.5) * 6
     else:                                   # 'paper': plain white sheet / desk
         img = np.ones((h, w, 3), np.float32) * np.array([236, 236, 232], np.float32)
         img += (rng.random((h, w, 1)) - 0.5) * 6
@@ -149,6 +167,8 @@ def ruler_texture(style, length_mm, rng):
 def object_shape(kind, size):
     """outline polygon in mm (centred at 0,0) and its exact area in mm²"""
     a, b = size
+    if kind == 'tshirt':
+        return tshirt_shape(a, b)
     if kind == 'rect':
         p = np.array([[-a / 2, -b / 2], [a / 2, -b / 2], [a / 2, b / 2], [-a / 2, b / 2]])
         return p, a * b
@@ -167,10 +187,114 @@ def object_shape(kind, size):
     return p, area
 
 
+def chaikin(p, n=3):
+    for _ in range(n):
+        q = np.roll(p, -1, 0)
+        p = np.stack([0.75 * p + 0.25 * q, 0.25 * p + 0.75 * q], 1).reshape(-1, 2)
+    return p
+
+
+def tshirt_shape(chest, length):
+    """flat-lay t-shirt seen from the front, centred; chest = width across the
+    body, length = neckline to hem (mm). Exact area of the returned polygon."""
+    k, L = chest / 500, length / 700
+    half = [(0, 22), (45, 17), (75, 7), (92, 0), (225, 38), (300, 92), (398, 168), (404, 176),
+            (330, 268), (322, 266), (262, 222), (250, 236), (252, 460), (255, 700), (130, 706)]
+    half = [(x * k, y * L) for x, y in half]
+    right = np.array(half)
+    left = right[::-1].copy(); left[:, 0] *= -1
+    p = np.vstack([right, left[1:-1]])            # closed loop, (0,20) … (0,705) shared once
+    p = chaikin(p, 2)                             # rounded corners, as fabric lies
+    # densify and add a small fabric wobble along the edge
+    seg = np.roll(p, -1, 0) - p
+    n = np.maximum(1, (np.hypot(*seg.T) / 3).astype(int))
+    p = np.vstack([p[i] + seg[i] * (np.arange(n[i])[:, None] / n[i]) for i in range(len(p))])
+    t = np.linspace(0, 2 * np.pi, len(p), endpoint=False)
+    tang = np.roll(p, -1, 0) - np.roll(p, 1, 0)
+    nrm = np.stack([tang[:, 1], -tang[:, 0]], 1) / (np.hypot(*tang.T)[:, None] + 1e-9)
+    p = p + nrm * (0.6 * np.sin(97 * t) + 0.4 * np.sin(213 * t + 1))[:, None]
+    p -= [0, (p[:, 1].max() + p[:, 1].min()) / 2]
+    x, y = p[:, 0], p[:, 1]
+    return p, 0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def seg_dist(xx, yy, a, b):
+    """distance of every texture pixel (in mm) to segment a-b"""
+    a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
+    d = b - a
+    t = np.clip(((xx - a[0]) * d[0] + (yy - a[1]) * d[1]) / max(1e-6, d @ d), 0, 1)
+    return np.hypot(xx - a[0] - t * d[0], yy - a[1] - t * d[1])
+
+
+def fabric_texture(poly, colour, rng, print_kind=None):
+    """knitted t-shirt: fine knit, wrinkles, seams, rolled-over edges, a chest
+    print. Lower texture resolution (shirts are big), returned with the RGBA."""
+    tt = 5                                       # px per mm
+    x0, y0 = poly.min(0) - 2
+    x1, y1 = poly.max(0) + 2
+    w, h = int((x1 - x0) * tt), int((y1 - y0) * tt)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32) / tt
+    xx += x0; yy += y0
+    shade = np.ones((h, w), np.float32)
+    # wrinkles: soft ridges with a lit and a shaded side
+    for _ in range(28):
+        c = np.array([rng.uniform(x0, x1), rng.uniform(y0, y1)])
+        ang = rng.uniform(0, np.pi) if rng.random() < .5 else rng.normal(np.pi / 2, .3)
+        L = rng.uniform(60, 260)
+        a = c - L / 2 * np.array([math.cos(ang), math.sin(ang)])
+        b = c + L / 2 * np.array([math.cos(ang), math.sin(ang)])
+        wd = rng.uniform(4, 14)
+        # signed side of the ridge → lit / shaded flank
+        side = (xx - c[0]) * -math.sin(ang) + (yy - c[1]) * math.cos(ang)
+        g = np.exp(-(seg_dist(xx, yy, a, b) / wd) ** 2)
+        shade += rng.uniform(0.08, 0.2) * g * np.tanh(side / wd * 1.5)
+    shade += (smooth_noise(h, w, 60 * tt, rng) - 0.5) * 0.12
+    col = np.asarray(colour, np.float32)
+    img = shade[..., None] * col
+    # knit: fine vertical wales + grain
+    img *= (1 + 0.04 * np.sin(xx * 2 * np.pi / 1.2))[..., None]
+    img += (rng.random((h, w, 1)) - 0.5) * 14
+    im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)); d = ImageDraw.Draw(im)
+    P = lambda x, y: ((x - x0) * tt, (y - y0) * tt)
+    seam = tuple(int(v) for v in np.clip(col * 0.72, 0, 255))
+    top, bot = poly[:, 1].min(), poly[:, 1].max()
+    cx = 0.0
+    # collar rib band and neck seam
+    nk = poly[(np.abs(poly[:, 0]) < 0.19 * (poly[:, 0].max() - poly[:, 0].min())) & (poly[:, 1] < top + 40)]
+    if len(nk):
+        nk = nk[np.argsort(nk[:, 0])]
+        d.line([P(x, y + 16) for x, y in nk], fill=seam, width=int(1.2 * tt))
+        d.line([P(x, y + 2) for x, y in nk], fill=tuple(int(v) for v in np.clip(col * 1.12, 0, 255)), width=int(14 * tt))
+    # hem and cuffs: double stitch lines
+    hw = poly[:, 0].max() * 0.68
+    for off in (18, 21):
+        d.line([P(-hw, bot - off), P(hw, bot - off)], fill=seam, width=max(1, int(0.5 * tt)))
+    # sleeve seams (shoulder → armpit), mirrored
+    xs = poly[:, 0].max()
+    for sgn in (1, -1):
+        d.line([P(sgn * 0.62 * xs, top + 45), P(sgn * 0.70 * xs, top + 225)], fill=seam, width=max(1, int(0.6 * tt)))
+    if print_kind:                               # chest print
+        r = 70
+        cy = top + 200
+        d.ellipse([P(cx - r, cy - r), P(cx + r, cy + r)], fill=print_kind[0])
+        d.text(P(cx, cy), print_kind[1], font=font(22 * tt), fill=print_kind[2], anchor='mm')
+    img = np.asarray(im).astype(np.float32)
+    mask = Image.new('L', (w, h), 0)
+    ImageDraw.Draw(mask).polygon([P(x, y) for x, y in poly], fill=255)
+    m = np.asarray(mask, np.float32)
+    # fabric edges roll over: darker 2-4 mm rim
+    dist = cv2.distanceTransform((m > 0).astype(np.uint8), cv2.DIST_L2, 5) / tt
+    img *= (1 - 0.22 * np.exp(-dist / 2.5))[..., None]
+    rgba = np.dstack([np.clip(img, 0, 255), m]).astype(np.uint8)
+    return rgba, x0, y0, tt
+
+
 def object_texture(kind, poly, print_kind, rng):
     """RGBA texture of the object's top face; poly in mm (centred)"""
     x0, y0 = poly.min(0) - 1
     x1, y1 = poly.max(0) + 1
+    if isinstance(print_kind, dict):
+        return fabric_texture(poly, print_kind['colour'], rng, print_kind.get('print'))
     w, h = int((x1 - x0) * T), int((y1 - y0) * T)
     if print_kind == 'photo':               # book cover: colourful picture + dark title band
         img = np.zeros((h, w, 3), np.float32)
@@ -206,7 +330,7 @@ def object_texture(kind, poly, print_kind, rng):
     mask = Image.new('L', (w, h), 0)
     ImageDraw.Draw(mask).polygon([((x - x0) * T, (y - y0) * T) for x, y in poly], fill=255)
     rgba = np.dstack([np.clip(img, 0, 255), np.asarray(mask, np.float32)]).astype(np.uint8)
-    return rgba, x0, y0
+    return rgba, x0, y0, T
 
 
 # ---------------------------------------------------------------- scene
@@ -242,12 +366,20 @@ def render(sc, out_dir):
 
     def draw_ruler(z):
         rt = ruler_texture(sc.get('ruler', 'wood'), sc.get('ruler_len', 200), r)
-        rh, rw = rt.shape[:2]
+        L_mm, W_mm = rt.shape[1] / T, rt.shape[0] / T       # exact size before any resize
         rx, ry = sc.get('ruler_pos', (-100, 110))
         rang = math.radians(sc.get('ruler_angle', 0))
+        # far away (t-shirt photos) the ruler is drawn much smaller than its texture:
+        # shrink it first with area averaging, as optics would, instead of letting
+        # the warp alias the thin tick marks into a moiré
+        tgt = cam.scale_at(rx, ry, z, (math.cos(rang), math.sin(rang))) * s
+        if tgt * 1.25 < T:
+            f = tgt * 1.25 / T
+            rt = cv2.resize(rt, (max(1, round(rt.shape[1] * f)), max(1, round(rt.shape[0] * f))), interpolation=cv2.INTER_AREA)
+        rh, rw = rt.shape[:2]
         # texture → world: rotate around (rx, ry)
         corners_t = np.float32([[0, 0], [rw, 0], [rw, rh], [0, rh]])
-        c = np.array([[0, 0], [rw / T, 0], [rw / T, rh / T], [0, rh / T]]) - [6, 0]
+        c = np.array([[0, 0], [L_mm, 0], [L_mm, W_mm], [0, W_mm]]) - [6, 0]
         R2 = np.array([[math.cos(rang), -math.sin(rang)], [math.sin(rang), math.cos(rang)]])
         wc = c @ R2.T + [rx, ry]
         M = cv2.getPerspectiveTransform(corners_t, np.float32(cam.project(np.hstack([wc, np.full((4, 1), z)])) * s))
@@ -274,10 +406,10 @@ def render(sc, out_dir):
             quad = cam.project([bot3[i], bot3[j], top3[j], top3[i]])
             shade = 0.8 + 0.2 * math.cos(math.atan2(*(world_poly[j] - world_poly[i])[::-1]))
             fill_poly(img, quad, tuple(float(v) for v in side_col * shade), s)
-    ot, tx0, ty0 = object_texture(obj_kind, poly, sc.get('print', 'photo'), r)
+    ot, tx0, ty0, tt = object_texture(obj_kind, poly, sc.get('print', 'photo'), r)
     # place texture: rotate around the object centre
     oh, ow = ot.shape[:2]
-    c = np.array([[tx0, ty0], [tx0 + ow / T, ty0], [tx0 + ow / T, ty0 + oh / T], [tx0, ty0 + oh / T]])
+    c = np.array([[tx0, ty0], [tx0 + ow / tt, ty0], [tx0 + ow / tt, ty0 + oh / tt], [tx0, ty0 + oh / tt]])
     wc = c @ rot.T + [ox, oy]
     M = cv2.getPerspectiveTransform(np.float32([[0, 0], [ow, 0], [ow, oh], [0, oh]]),
                                     np.float32(cam.project(np.hstack([wc, np.full((4, 1), h_obj)])) * s))
@@ -347,6 +479,26 @@ SCENES = [
          note='close-up without zoom (wide angle)'),
     dict(name='s16-steel-ruler', obj='leaf', size=(120, 60), print='leaf', table='paper', height=0.3, ruler='steel',
          note='steel ruler'),
+    # t-shirts (men's M flat lay, chest 50-52 cm, length 70-72 cm): phone held ~1 m above the floor,
+    # fabric ~3 mm thick, the 1 mm ticks are only ~3.5 px apart in the photo
+    dict(name='t01-tshirt-navy-floor', obj='tshirt', size=(500, 700), print={'colour': (38, 48, 82),
+         'print': ((235, 190, 60), 'SURF', (38, 48, 82))}, table='floor', table_mm=(1500, 1800),
+         height=3, shadow=1.5, side_color=(28, 34, 58), D=1000, zoom=1, obj_pos=(0, -60),
+         ruler='wood', ruler_len=300, ruler_pos=(-150, 400), seed=11,
+         note='navy t-shirt on an oak floor, 30 cm ruler below the hem'),
+    dict(name='t02-tshirt-white-bedsheet', obj='tshirt', size=(520, 720), print={'colour': (246, 246, 244)},
+         table='sheet', table_mm=(1500, 1800), height=3, shadow=1.5, side_color=(220, 220, 218), D=1050, zoom=1,
+         obj_pos=(0, -50), obj_angle=4, ruler='tape', ruler_len=300, ruler_pos=(-150, 420), seed=12,
+         note='white t-shirt on a white bed sheet (low contrast), tape measure'),
+    dict(name='t03-tshirt-grey-carpet-tilt', obj='tshirt', size=(500, 700), print={'colour': (150, 152, 156),
+         'print': ((180, 30, 40), '42', (240, 240, 240))}, table='carpet', table_mm=(1500, 1800),
+         height=3, shadow=1.5, side_color=(110, 110, 114), D=1000, zoom=1, pitch=6, obj_pos=(0, -60),
+         ruler='steel', ruler_len=300, ruler_pos=(-150, 400), seed=13,
+         note='grey t-shirt on carpet, phone tilted 6 deg'),
+    dict(name='t04-tshirt-red-ruler-on-shirt', obj='tshirt', size=(500, 700), print={'colour': (178, 32, 40)},
+         table='floor', table_mm=(1500, 1800), height=3, shadow=1.5, side_color=(130, 22, 30), D=2000, zoom=2,
+         obj_pos=(0, 0), ruler='wood', ruler_len=300, ruler_on_object=True, ruler_pos=(-150, 30), seed=14,
+         note='red t-shirt, ruler lying across the shirt, photo from standing height with 2x zoom'),
 ]
 
 

@@ -89,7 +89,7 @@ const Ruler = (() => {
   const hann = new Float32Array(T).map((_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (T - 1)));
 
   // returns tiles with a strong single-frequency periodic pattern
-  function scanTiles(G) {
+  function scanTiles(G, minPer = 2.8) {
     const { g, w, h } = G;
     const re = new Float64Array(T * T), im = new Float64Array(T * T);
     const rr = new Float64Array(T), ri = new Float64Array(T);
@@ -116,11 +116,11 @@ const Ruler = (() => {
           fft(rr, ri);
           for (let y = 0; y < T; y++) { re[y * T + x] = rr[y]; im[y * T + x] = ri[y]; }
         }
-        // peak in the band of periods 2.8 … 24 px (half plane)
+        // peak in the band of periods minPer (2.8) … 24 px (half plane)
         let best = 0, bu = 0, bv = 0, sum = 0, cnt = 0;
         for (let v2 = 0; v2 < T / 2; v2++) for (let u2 = -T / 2 + 1; u2 < T / 2; u2++) {
           const r = Math.hypot(u2, v2);
-          if (r < T / 24 || r > T / 2.8) continue;
+          if (r < T / 24 || r > T / minPer) continue;
           if (v2 === 0 && u2 < 0) continue;
           const idx = v2 * T + ((u2 + T) % T);
           // ×r² whitens the spectrum: straight edges (∝1/r²) no longer look periodic
@@ -514,8 +514,10 @@ const Ruler = (() => {
   /* ---------- public ---------- */
 
   // full automatic search. Coordinates returned in source-image pixels.
-  function detect(G) {
-    const tiles = scanTiles(G);
+  // minPer: shortest tick spacing searched for (px); lower it only for a
+  // full-resolution pass, where 1 mm ticks may be just 2–3 px apart
+  function detect(G, { minPer = 2.8 } = {}) {
+    const tiles = scanTiles(G, minPer);
     if (Ruler.debug) Ruler.debug.tiles = tiles;
     if (tiles.length < 3) return null;
     // vote: orientation (6° bins) × period (log bins)
@@ -592,7 +594,7 @@ const Ruler = (() => {
         if (tried.has(sig)) continue;
         tried.add(sig);
         const o = { x: n.x * band.bo, y: n.y * band.bo };
-        const line = fitLine(G, o, d, t0, t1, T * 0.75, Math.max(2.8, per * 0.4), per * 1.35);
+        const line = fitLine(G, o, d, t0, t1, T * 0.75, Math.max(minPer, per * 0.4), per * 1.35);
         if (!line) continue;
         const tk = locateTicks(line.x, line.P);
 

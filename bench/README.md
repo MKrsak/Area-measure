@@ -6,7 +6,11 @@ Measures how far the app's area is from the true area, on
   exactly known size photographed next to a ruler, and
 * **synthetic photos** rendered by `synth.py` with a pinhole camera model, so
   that every error source (tilt, object thickness, shadow, blur, low contrast …)
-  can be switched on alone and the true area is exact.
+  can be switched on alone and the true area is exact. `t01`–`t04` are flat-lay
+  t-shirts (chest 50–52 cm, length 70–72 cm, fabric texture, wrinkles, seams,
+  rolled edges) shot from ~1 m: no real t-shirt photo with a known area exists
+  (size charts give chest width and length, not the silhouette area), so the
+  outline polygon's exact area is the truth.
 
 ```sh
 pip install opencv-python-headless numpy pillow

@@ -156,7 +156,15 @@ async function findRulerAuto() {
   await nextFrame();
   try {
     // 1. rough location on a reduced image, 2. zoom in on it at full resolution
-    const coarse = Ruler.detect(gray());
+    let coarse = Ruler.detect(gray());
+    // big objects (a t-shirt) are shot from ~1 m: the 1 mm ticks are then only
+    // 2–3 px apart in the photo and vanish in the reduced image – look again at
+    // full resolution (capped, so huge 48 MP photos stay manageable)
+    if (!coarse && maxSide() > 2400 * 1.2) {
+      setBusy('🔍 Looking closer for the ruler…');
+      await nextFrame();
+      coarse = Ruler.detect(Ruler.makeGray(state.src, null, Math.min(1, 4200 / maxSide())), { minPer: 2.2 });
+    }
     let res = null;
     if (coarse) {
       setBusy('🔍 Zooming in on the ruler…');
@@ -495,6 +503,22 @@ function segmentBox(shadowMode = 2) {
   let cnt = 0;
   for (const v of comp) cnt += v;
   if (shadowMode && cnt < bw * bh * 0.01) return segmentBox(shadowMode - 1);
+  // still just a speck: the object is probably as bright as the background and
+  // has its colour (a white t-shirt on a white sheet), which the light/shadow
+  // logic above takes for background – let GrabCut look at the whole box
+  if (!state.boxFromAI && cnt < bw * bh * 0.002) {
+    const before = state.objectSource, bgLike = state.bgLike;
+    segmentGrabCut();
+    let n = 0;
+    for (const v of state.mask) n += v;
+    if (n > Math.max(cnt * 5, bw * bh * 0.002)) {
+      state.objectSource = before.replace(/ · straightened.*$/, '') + ' · colour models (GrabCut)' +
+        (state.quad ? ' · straightened to a rectangle' : '');
+      return;
+    }
+    state.objectSource = before;
+    state.bgLike = bgLike;
+  }
 
   state.mask.fill(0);
   for (let y = 0; y < bh; y++)
